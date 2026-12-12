@@ -3,7 +3,6 @@ name: Mirror signed catalog
 "on":
   push:
     branches: [catalog-live]
-  workflow_dispatch:
 
 permissions:
   contents: write
