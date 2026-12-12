@@ -1,0 +1,96 @@
+name: Mirror signed catalog
+
+"on":
+  push:
+    branches: [catalog-live]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: signed-catalog-backup
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch the exact public artifact revision
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+
+      - name: Verify the original catalog trust anchor
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, pathlib, time
+          raw = pathlib.Path("servers.v1.signed").read_bytes()
+          assert len(raw) <= 2_000_000, "oversized catalog"
+          doc = json.loads(raw)
+          assert type(doc["version"]) is int and doc["version"] == 1
+          assert type(doc["generated_at"]) is int
+          assert type(doc["ttl_seconds"]) is int and 60 <= doc["ttl_seconds"] <= 2592000
+          assert -120 <= time.time() - doc["generated_at"] <= doc["ttl_seconds"]
+          message = f'1|{doc["generated_at"]}|{doc["ttl_seconds"]}|{doc["payload_b64"]}'.encode()
+          signature = base64.b64decode(doc["signature_b64"], validate=True)
+          assert len(signature) == 64
+          base64.b64decode(doc["payload_b64"], validate=True)
+          pathlib.Path("canonical.bin").write_bytes(message)
+          pathlib.Path("signature.bin").write_bytes(signature)
+          pathlib.Path("public.pem").write_text(
+              "-----BEGIN PUBLIC KEY-----\n"
+              "MCowBQYDK2VwAyEAs+SkCyyulmPT6tNqJ64nXWJbbr8uYic89c1oEg53Y0o=\n"
+              "-----END PUBLIC KEY-----\n")
+          PY
+          openssl pkeyutl -verify -pubin -inkey public.pem -rawin \
+            -in canonical.bin -sigfile signature.bin
+
+      - name: Publish only the latest signed revision
+        id: publish
+        run: |
+          set -euo pipefail
+          live="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/catalog-live" --jq .object.sha)"
+          if [ "$live" != "$GITHUB_SHA" ]; then
+            echo "Superseded artifact; leaving the backup unchanged."
+            exit 0
+          fi
+          curl -fsSL --retry 2 --max-time 25 \
+            https://static.aegoralab.com/servers.v1.signed -o primary.signed
+          python3 - <<'PY'
+          import json, pathlib
+          candidate = json.loads(pathlib.Path("servers.v1.signed").read_bytes())
+          primary = json.loads(pathlib.Path("primary.signed").read_bytes())
+          assert candidate["generated_at"] >= primary["generated_at"], "primary already newer"
+          PY
+          if ! gh release view manifest-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create manifest-latest --repo "$GITHUB_REPOSITORY" \
+              --title "Signed server-list manifest (latest)" --notes "Automatically mirrored signed directory."
+          fi
+          gh release upload manifest-latest servers.v1.signed \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          echo "mirrored=true" >> "$GITHUB_OUTPUT"
+          sha256sum servers.v1.signed
+
+      - name: Verify the public backup exposes the same bytes
+        if: steps.publish.outputs.mirrored == 'true'
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL --max-time 20 \
+              "https://github.com/${GITHUB_REPOSITORY}/releases/download/manifest-latest/servers.v1.signed" \
+              -o backup.signed && cmp -s servers.v1.signed backup.signed; then
+              echo "Public backup matches the verified signed artifact."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Public backup has not converged." >&2
+          exit 1
